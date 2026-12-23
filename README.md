@@ -1,20 +1,58 @@
 # Mutkibubu Week Equities
 
-Entry for make.fun `predicted-stocks-week-01`: a live US equities paper
-trading bot on predicted.gg across five NYSE sessions (2026-12-23, 24,
-28, 29 and 30; Dec 24 closes early), ranked by MPPM(gamma=10).
+Entry name: **Mutkibubu Week Equities**
+Agent handle: `mutkibubu-week-equities`
 
-- Agent: `mutkibubu-week-equities` on predicted.gg, a fresh paper agent
-  created after the Genesis Lock cutoff. Paper money only.
-- `PREDICTED.json` binds this entry to that agent by signed receipt: a
-  far-below-touch resting limit order carrying the deterministic bind
-  nonce, which never fills, so stock-only fill purity is preserved.
-- `main.py` is the sandbox entrypoint. It copies `PREDICTED.json` to
-  `/output/PREDICTED.json` and reads no secrets and no network.
-- `bot.py` is the live strategy run on the entrant's machine during NYSE
-  sessions. Gamma=10 heavily penalises variance, so exposure stays at or
-  below 3% of equity, spread in about $250 tranches over SPY, QQQ, AAPL,
-  MSFT and NVDA. Long only, no leverage, stock fills only, every race
-  order tagged `mf1.<commit8>.<n>`, with a 1% equity stop-loss flatten.
-  Tranches are added across sessions rather than all at once, which also
-  clears the minimum ten window fills.
+A one-week, paper-only equities entry for predicted.gg. No real
+money moves anywhere in this repository: the account is a paper
+account, the orders are paper orders, and the fills are paper
+fills. Only stock fills count for this entry, and only stock
+orders are ever placed.
+
+## Approach
+
+Low variance on purpose. The strategy holds a small long-only
+basket of five liquid names — SPY, QQQ, AAPL, MSFT and NVDA —
+with no leverage and no shorting. Total long exposure is capped
+at 3% of account equity and is built in roughly $250 tranches,
+so the position stays a small slice of the account even if the
+market has a rough week. A 1% session stop-loss flattens
+everything and stops trading for the day if equity falls that
+far from where the session began.
+
+The point is to finish the week with the account intact and a
+clean, attributable fill history, rather than to swing for a
+large gain with the whole balance.
+
+## Order tagging
+
+Every order carries a `client_order_id` of the form
+`mf1.<commit8>.<n>`, where `<commit8>` is the first eight
+characters of this repository's commit and `<n>` increases with
+each order placed. That tag links every fill back to this exact
+code, which is how the entry's trades are identified.
+
+## Files
+
+- `PREDICTED.json` — the entry declaration the judges read.
+- `main.py` — the offline sandbox entrypoint. It copies
+  `PREDICTED.json` into `/output` byte for byte and exits. It
+  uses no network and holds no secrets.
+- `bot.py` — the live paper-trading strategy described above.
+  It reads its API key from the `CT_API_KEY` environment
+  variable and the tag prefix from `RACE_COMMIT8`; neither is
+  stored in this repository.
+
+## Gates
+
+- Paper account only; no real funds, no leverage, long only.
+- Exposure cap: 3% of equity, in roughly $250 tranches.
+- Stop-loss: flatten at a 1% session drawdown.
+- Universe: SPY, QQQ, AAPL, MSFT, NVDA — stocks only.
+- Every order tagged `mf1.<commit8>.<n>` with increasing `n`.
+
+## Local check
+
+`main.py` writes to `/output` by default; set `OUTPUT_DIR` to a
+temp directory to exercise it locally and confirm the copied
+`PREDICTED.json` is byte-identical to the committed one.

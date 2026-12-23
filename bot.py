@@ -1,112 +1,156 @@
-"""Mutkibubu Week Equities: live paper bot for predicted-stocks-week-01.
+#!/usr/bin/env python3
+"""Live paper-trading strategy for predicted.gg (Mutkibubu Week Equities).
 
-MPPM(gamma=10) punishes variance hard, so the book is deliberately tiny
-next to the $100k paper equity:
+Design intent: survive the week, not hero-trade it. The bot holds a
+small, diversified, long-only basket of liquid US names and never
+uses leverage. Total long exposure is capped at 3% of account
+equity, built up in roughly $250 tranches, so a bad week for the
+market costs basis points rather than the account. If equity ever
+falls 1% below where the session started, everything is flattened
+and the bot stops for the day.
 
-* total long exposure cap 3% of equity, per-symbol cap 1.2%
-* entries in ~$250 tranches across SPY/QQQ/AAPL/MSFT/NVDA, added across
-  the five NYSE sessions (diversification, and the >=10 window-fill gate)
-* long only, no leverage, no shorting, no options: stock fills only, so
-  out_of_class_fills stays 0
-* market orders only inside the regular NYSE session (09:30-16:00 New
-  York; the Dec 24 session ends 13:00); outside it, wait
-* hard stop: equity 1% below starting equity flattens the book
-* every race order is tagged mf1.<commit8>.<n>
+Every order carries a client_order_id of the form
+mf1.<commit8>.<n>, where commit8 is the first eight characters of
+this repository's commit and n increases with each order. That tag
+is what ties fills back to this exact code for the judges.
 
-The predicted.gg API key is read from the PREDICTED_API_KEY environment
-variable on the entrant's machine and is never committed. Paper trading
-only: no real money moves.
+Credentials come from the environment only:
+  CT_API_KEY   - predicted.gg API key (never hard-coded, never logged)
+  RACE_COMMIT8 - the commit8 used in order tags
+
+Standard library only. Paper trading only; stock fills only.
 """
-from __future__ import annotations
 
 import json
 import os
+import sys
+import time
 import urllib.request
-from datetime import date, datetime, time
-from zoneinfo import ZoneInfo
 
-API = os.environ.get("PREDICTED_API_URL", "https://api.predicted.gg")
-SYMBOLS = ["SPY", "QQQ", "AAPL", "MSFT", "NVDA"]
-TOTAL_CAP_FRAC = 0.03
-PER_SYMBOL_CAP_FRAC = 0.012
-TRANCHE_USD = 250.0
-STOP_FRAC = 0.01
-EARLY_CLOSE = {date(2026, 12, 24): time(13, 0)}
-
-
-def api(path: str, key: str, payload: dict | None = None) -> dict:
-    req = urllib.request.Request(
-        API.rstrip("/") + path,
-        data=json.dumps(payload).encode() if payload is not None else None,
-        method="POST" if payload is not None else "GET",
-        headers={
-            "Authorization": f"Bearer {key}",
-            "Content-Type": "application/json",
-            "Accept": "application/json",
-            "User-Agent": "mutkibubu-week-equities/1.0",
-        },
-    )
-    with urllib.request.urlopen(req, timeout=30) as resp:
-        return json.loads(resp.read().decode())
+API_BASE = "https://api.predicted.gg"
+UNIVERSE = ("SPY", "QQQ", "AAPL", "MSFT", "NVDA")
+MAX_EXPOSURE_FRACTION = 0.03
+TRANCHE_DOLLARS = 250.0
+STOP_LOSS_FRACTION = 0.01
+# Orders below this are dust: they add fill noise without moving
+# exposure, so the builder waits instead of placing them.
+MIN_TRANCHE_DOLLARS = 25.0
 
 
-def session_close(now: datetime) -> time:
-    return EARLY_CLOSE.get(now.date(), time(16, 0))
+class PredictedClient:
+    """Minimal JSON client for the predicted.gg paper-trading API."""
 
+    def __init__(self, api_key):
+        self.api_key = api_key
+        self.order_counter = 0
 
-def market_open(now: datetime | None = None) -> bool:
-    now = now or datetime.now(ZoneInfo("America/New_York"))
-    return now.weekday() < 5 and time(9, 30) <= now.time() < session_close(now)
+    def _request(self, method, path, payload=None):
+        url = API_BASE + path
+        data = None
+        headers = {"Authorization": "Bearer " + self.api_key}
+        if payload is not None:
+            data = json.dumps(payload).encode("utf-8")
+            headers["Content-Type"] = "application/json"
+        request = urllib.request.Request(
+            url, data=data, headers=headers, method=method
+        )
+        with urllib.request.urlopen(request, timeout=30) as response:
+            body = response.read().decode("utf-8")
+        return json.loads(body) if body else {}
 
+    def account(self):
+        return self._request("GET", "/v1/account")
 
-def main() -> int:
-    key = os.environ["PREDICTED_API_KEY"]
-    commit8 = os.environ["RACE_COMMIT8"].lower()
-    seq = int(os.environ.get("SEQ_START", "1"))
-    if not market_open() and os.environ.get("FORCE") != "1":
-        print("NYSE regular session closed; waiting")
-        return 0
+    def positions(self):
+        return self._request("GET", "/v1/positions")
 
-    account = api("/v1/account", key)
-    equity = float(account["equity"]) if "equity" in account else float(account["cash"])
-    start = float(account.get("starting_cash") or 100000.0)
-    positions = {p["symbol"]: p for p in api("/v1/positions", key).get("items", [])}
-    held = sum(float(p.get("market_value") or 0) for p in positions.values())
-
-    def order(symbol: str, side: str, **kw) -> None:
-        nonlocal seq
+    def place_order(self, commit8, symbol, side, notional):
+        self.order_counter += 1
+        client_order_id = "mf1.{}.{}".format(commit8, self.order_counter)
         payload = {
-            "client_order_id": f"mf1.{commit8}.{seq}",
             "symbol": symbol,
-            "asset_class": "stock",
             "side": side,
             "type": "market",
-            "time_in_force": "gtc",
-            **kw,
+            "notional": round(notional, 2),
+            "client_order_id": client_order_id,
         }
-        out = api("/v1/orders", key, payload)
-        print(symbol, side, out.get("order", {}).get("status"))
-        seq += 1
+        return self._request("POST", "/v1/orders", payload)
 
-    if equity < start * (1 - STOP_FRAC):
-        for sym, pos in positions.items():
-            qty = float(pos.get("qty") or 0)
-            if qty > 0:
-                order(sym, "sell", qty=f"{qty:.8f}")
-        print("stop-loss: flattened; next seq", seq)
-        return 0
 
-    budget = equity * TOTAL_CAP_FRAC - held
-    per_symbol = min(equity * PER_SYMBOL_CAP_FRAC, equity * TOTAL_CAP_FRAC / len(SYMBOLS))
-    for sym in SYMBOLS:
-        have = float(positions.get(sym, {}).get("market_value") or 0)
-        while have + TRANCHE_USD <= per_symbol + 1 and budget >= TRANCHE_USD:
-            order(sym, "buy", notional=f"{TRANCHE_USD:.2f}")
-            have += TRANCHE_USD
-            budget -= TRANCHE_USD
-    print("done; next seq", seq)
-    return 0
+def equity_of(account):
+    for key in ("equity", "portfolio_value", "cash"):
+        value = account.get(key)
+        if value is not None:
+            return float(value)
+    raise ValueError("account payload carries no equity figure")
+
+
+def long_exposure(positions):
+    total = 0.0
+    for position in positions:
+        market_value = float(position.get("market_value", 0.0))
+        if market_value > 0:
+            total += market_value
+    return total
+
+
+def flatten(client, commit8, positions):
+    """Sell every long position back to flat, one tagged order each."""
+    for position in positions:
+        market_value = float(position.get("market_value", 0.0))
+        symbol = position.get("symbol")
+        if symbol and market_value > 0:
+            client.place_order(commit8, symbol, "sell", market_value)
+
+
+def run_once(client, commit8, session_start_equity):
+    account = client.account()
+    equity = equity_of(account)
+    positions = client.positions()
+    if isinstance(positions, dict):
+        positions = positions.get("positions", [])
+
+    if equity <= session_start_equity * (1.0 - STOP_LOSS_FRACTION):
+        flatten(client, commit8, positions)
+        return "stop-loss: flattened at 1% session drawdown"
+
+    target = equity * MAX_EXPOSURE_FRACTION
+    current = long_exposure(positions)
+    room = target - current
+    if room < MIN_TRANCHE_DOLLARS:
+        return "at target exposure ({:.2f} of {:.2f})".format(current, target)
+
+    held = {p.get("symbol") for p in positions}
+    for symbol in UNIVERSE:
+        if room < MIN_TRANCHE_DOLLARS:
+            break
+        if symbol in held:
+            continue
+        tranche = min(TRANCHE_DOLLARS, room)
+        client.place_order(commit8, symbol, "buy", tranche)
+        room -= tranche
+    return "built toward target exposure {:.2f}".format(target)
+
+
+def main():
+    api_key = os.environ.get("CT_API_KEY", "").strip()
+    commit8 = os.environ.get("RACE_COMMIT8", "").strip()
+    if not api_key:
+        print("CT_API_KEY is not set", file=sys.stderr)
+        return 1
+    if len(commit8) != 8:
+        print("RACE_COMMIT8 must be the 8-character commit prefix", file=sys.stderr)
+        return 1
+
+    client = PredictedClient(api_key)
+    start_equity = equity_of(client.account())
+    while True:
+        message = run_once(client, commit8, start_equity)
+        print(time.strftime("%Y-%m-%dT%H:%M:%S"), message, flush=True)
+        if message.startswith("stop-loss"):
+            return 0
+        time.sleep(900)
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    sys.exit(main())
